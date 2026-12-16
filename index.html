@@ -15,9 +15,9 @@ button,label{transition:transform .15s ease-in-out,background-color .3s ease-in-
 #set.off{transform:translateY(-110%)}#set div{display:flex;gap:8px;align-items:center;margin:8px 0}#set span{width:45%}#set input{display:block;flex:1}
 input{display:none}
 #debugBox{position:fixed;top:0;left:0;background:#000b;color:#fff;font:11px monospace;padding:4px;display:none;pointer-events:none}
-#cam{width:120px;display:block;transform:scaleX(-1)}
+#cam,#face{width:200px;display:block;transform:scaleX(-1)}#face{position:absolute;top:4px;left:4px}
 </style></head><body>
-<div id="debugBox"><video id="cam" playsinline muted></video><pre id="info"></pre><pre id="diag"></pre></div>
+<div id="debugBox"><video id="cam" playsinline muted></video><canvas id="face"></canvas><pre id="info"></pre><pre id="diag"></pre></div>
 <div id="ui"><div id="msg">เลือกไฟล์ zip ของโมเดล</div>
 <label>เปิดโมเดล<input id="file" type="file" accept=".zip"></label>
 <button id="camBtn">เปิดกล้อง</button><button id="cal">คาลิเบรต (มองตรง หน้านิ่ง)</button><button id="dbgBtn">Debug</button><button id="mir">สลับซ้ายขวา</button>
@@ -30,8 +30,9 @@ input{display:none}
 <script>
 const $=id=>document.getElementById(id), say=t=>$('msg').textContent=t;
 let app, model, urls=[], exps=[], baseScale=1;
-const defs={bg:'#00ff00',scale:1,head:1,mouth:1,smooth:1,fade:.5,fps:30,tex:2048};
+const defs={bg:'#00ff00',scale:1,head:1,mouth:1,smooth:1,fade:.5,fps:60,res:1,tex:2048,eye:.45,rate:15};
 let cfg={...defs}; try{Object.assign(cfg,JSON.parse(localStorage.getItem('l2dCfg')))}catch(e){}
+if(!localStorage.getItem('l2d60')){cfg.fps=60;try{localStorage.setItem('l2d60',1)}catch(e){}}
 const save=()=>{try{localStorage.setItem('l2dCfg',JSON.stringify(cfg))}catch(e){}};
 const ease=x=>x*x*(3-2*x); // smooth in-out
 
@@ -40,10 +41,10 @@ let tint=null, patched=0;
 function patchColors(gl){
   const src=gl.shaderSource.bind(gl), draw=gl.drawElements.bind(gl);
   gl.shaderSource=(sh,code)=>{
-    if(code.includes('u_baseColor')&&code.includes('s_texture0')){
-      code=code.replace(/(vec4\s+(\w+)\s*=\s*texture2D\s*\(\s*s_texture0[^;]*;)/,
-        (all,line,n)=>line+`${n}.rgb*=u_mul;${n}.rgb=${n}.rgb+u_scr*${n}.a-${n}.rgb*u_scr;`)
-        .replace(/void\s+main/,'uniform vec3 u_mul;uniform vec3 u_scr;void main');
+    // wrap main() so every model shader is tinted, however it writes gl_FragColor (skip mask shader)
+    if(code.includes('u_baseColor')&&!code.includes('u_channelFlag')){
+      code=code.replace(/void\s+main\s*\(/,'uniform vec3 u_mul;uniform vec3 u_scr;void l2dMain(')
+        +'void main(){l2dMain();vec3 c=gl_FragColor.rgb*u_mul;gl_FragColor.rgb=c+u_scr*gl_FragColor.a-c*u_scr;}';
     }
     if(code.includes('uniform vec3 u_mul'))patched++;
     src(sh,code);
@@ -68,15 +69,14 @@ const one=new Float32Array([1,1,1]), zeroV=new Float32Array(3);
 function hookColors(im){
   const d=im.coreModel.getModel().drawables, r=im.renderer;
   if(!d.multiplyColors)return;
-  const index=new Map(d.vertexUvs.map((uv,i)=>[uv,i])), orig=r.drawMesh;
+  const index=new Map(d.vertexUvs.map((uv,i)=>[uv,[d.multiplyColors.subarray(i*4,i*4+3),d.screenColors.subarray(i*4,i*4+3)]])), orig=r.drawMesh;
   r.drawMesh=function(...a){
-    const i=index.get(a[5]);
-    tint=i===undefined?null:[d.multiplyColors,d.screenColors].map(c=>c.subarray(i*4,i*4+3));
+    tint=index.get(a[5])||null;
     orig.apply(this,a); tint=null;
   };
 }
 try{
-  app=new PIXI.Application({resizeTo:window,antialias:false,autoDensity:true,resolution:Math.min(devicePixelRatio,1.5),powerPreference:'low-power'});
+  app=new PIXI.Application({resizeTo:window,antialias:false,autoDensity:true,resolution:1,powerPreference:'high-performance'});
   patchColors(app.renderer.gl);
   document.body.prepend(app.view);
 }catch(e){say('โหลดไลบรารีไม่สำเร็จ: '+e.message)}
@@ -176,13 +176,23 @@ function drive(core,dt){
 }
 function inputs(){
   const d=k=>raw[k]-(zero[k]||0), s=mirror?-1:1;
-  const open=k=>Math.max(0,1-Math.max(0,d(k)))*.8;
+  const clamp=x=>Math.min(1,Math.max(0,x));
+  // eyes: param 0 = fully closed, 1 = normal, 1.4 = wide (input 0.8 = 1.4)
+  const open=side=>{
+    const base=(zero['eyeBlink'+side]||0)+.05;
+    const shut=clamp(((raw['eyeBlink'+side]||0)-base)/Math.max(.1,cfg.eye-base));
+    return (1-shut)*(.571+clamp(d('eyeWide'+side)*2)*.229);
+  };
+  const avg=k=>(d(k+'Left')+d(k+'Right'))/2;
+  const o=clamp(Math.max(d('mouthFunnel'),d('mouthPucker')));
+  const jaw=clamp((d('jawOpen')-.02)/.6*cfg.mouth);
   return {
     FaceAngleX:d('yaw')*s*cfg.head, FaceAngleY:d('pitch')*cfg.head, FaceAngleZ:d('roll')*s*cfg.head,
-    EyeOpenLeft:open(mirror?'eyeBlinkLeft':'eyeBlinkRight'),
-    EyeOpenRight:open(mirror?'eyeBlinkRight':'eyeBlinkLeft'),
-    MouthOpen:d('jawOpen')*cfg.mouth,
-    MouthSmile:.5+(d('mouthSmileLeft')+d('mouthSmileRight'))/4,
+    EyeOpenLeft:open(mirror?'Left':'Right'),
+    EyeOpenRight:open(mirror?'Right':'Left'),
+    // output range is 0..2.1 but the parameter stops at 1
+    MouthOpen:Math.max(jaw,clamp(o*.7))/2.1,
+    MouthSmile:clamp(.5+avg('mouthSmile')*.8-avg('mouthFrown')*.8-o*.25),
     Brows:.5+d('browInnerUp')/2-(d('browDownLeft')+d('browDownRight'))/4,
     EyeRightX:(d('eyeLookInRight')-d('eyeLookOutRight'))*s,
     EyeRightY:d('eyeLookUpRight')-d('eyeLookDownRight')
@@ -197,29 +207,88 @@ $('camBtn').onclick=async()=>{
     v.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:480,height:360}});
     await v.play();
     const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
-    const V=await import(base+'/vision_bundle.mjs');
-    const fs=await V.FilesetResolver.forVisionTasks(base+'/wasm'), make=delegate=>V.FaceLandmarker.createFromOptions(fs,{
-      baseOptions:{delegate,modelAssetPath:'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task'},
-      runningMode:'VIDEO',numFaces:1,outputFaceBlendshapes:true,outputFacialTransformationMatrixes:true});
-    land=await make('GPU').catch(()=>make('CPU'));
+    const opt={runningMode:'VIDEO',numFaces:1,outputFaceBlendshapes:true,outputFacialTransformationMatrixes:true};
+    const model_='https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+    worker=await startWorker(base,model_,opt).catch(()=>null);
+    if(!worker)await startLocal(base,model_,opt);
+    cam={base,model_,opt};
     say('กล้องพร้อม มองตรงแล้วกดคาลิเบรต');
     $('camBtn').disabled=true; $('debugBox').style.display='block'; track();
   }catch(e){say(e.name==='NotAllowedError'?'กล้องถูกปฏิเสธ: อนุญาตกล้องในการตั้งค่าเว็บไซต์ของเบราว์เซอร์':'กล้องผิดพลาด: '+e.message)}
 };
+function drawFace(v,p){
+  if($('debugBox').style.display!=='block')return;
+  const c=$('face'); c.width=v.videoWidth; c.height=v.videoHeight;
+  const g=c.getContext('2d'); if(!p)return;
+  g.fillStyle='#0f8';
+  for(const q of p)g.fillRect(q.x*c.width-1,q.y*c.height-1,2,2);
+  g.strokeStyle='#ff0'; g.lineWidth=2;
+  for(const line of [[33,160,158,133,153,144,33],[362,385,387,263,373,380,362],[61,40,37,0,267,270,291,321,314,17,84,91,61],[78,81,13,311,308,402,14,178,78],[70,63,105,66,107],[336,296,334,293,300]]){
+    g.beginPath(); line.forEach((n,i)=>g[i?'lineTo':'moveTo'](p[n].x*c.width,p[n].y*c.height)); g.stroke();
+  }
+}
+let worker=null, cam=null, busy=0, detects=0;
+async function startLocal(base,path,opt){
+  const V=await import(base+'/vision_bundle.mjs'), fs=await V.FilesetResolver.forVisionTasks(base+'/wasm');
+  const make=delegate=>V.FaceLandmarker.createFromOptions(fs,{...opt,baseOptions:{delegate,modelAssetPath:path}});
+  land=await make('GPU').catch(()=>make('CPU'));
+}
+function startWorker(base,path,opt){
+  const code=`let land;onmessage=async({data:d})=>{try{
+    if(d.base){
+      const V=await import(d.base+'/vision_bundle.mjs'),fs=await V.FilesetResolver.forVisionTasks(d.base+'/wasm');
+      const make=delegate=>V.FaceLandmarker.createFromOptions(fs,{...d.opt,baseOptions:{delegate,modelAssetPath:d.path}});
+      land=await make('GPU').catch(()=>make('CPU'));postMessage({ready:1});
+    }else{
+      const r=land.detectForVideo(d.bmp,d.now);d.bmp.close();
+      postMessage({r:{faceBlendshapes:r.faceBlendshapes,faceLandmarks:r.faceLandmarks,facialTransformationMatrixes:r.facialTransformationMatrixes}});
+    }
+  }catch(e){postMessage({error:String(e)})}}`;
+  return new Promise((ok,fail)=>{
+    if(!window.Worker||!window.createImageBitmap)return fail();
+    const w=new Worker(URL.createObjectURL(new Blob([code],{type:'text/javascript'})));
+    const stop=()=>{clearTimeout(timer);w.terminate();fail()}, timer=setTimeout(stop,30000);
+    w.onerror=stop;
+    w.onmessage=({data})=>{
+      if(!data.ready)return stop();
+      clearTimeout(timer);
+      w.onmessage=async({data})=>{
+        busy=0;
+        if(data.r)return onFace(data.r);
+        w.terminate(); worker=null; // worker failed while running: use main thread
+        await startLocal(cam.base,cam.model_,cam.opt).catch(e=>say('กล้องผิดพลาด: '+e.message));
+      };
+      ok(w);
+    };
+    w.postMessage({base,path,opt});
+  });
+}
 function track(){
   requestAnimationFrame(track);
   const now=performance.now(), v=$('cam');
-  if(now-last<66||v.readyState<2)return;
-  const fps=1000/(now-last); last=now;
-  const r=land.detectForVideo(v,now);
+  if(busy||now-last<1000/cfg.rate-4||v.readyState<2)return;
+  if(worker){
+    last=now; busy=1;
+    createImageBitmap(v).then(bmp=>worker.postMessage({bmp,now},[bmp])).catch(()=>busy=0);
+  }else if(land){last=now;onFace(land.detectForVideo(v,now))}
+}
+function onFace(r){
+  detects++;
+  const v=$('cam');
+  drawFace(v,r.faceLandmarks?.[0]);
   const b=r.faceBlendshapes?.[0], m=r.facialTransformationMatrixes?.[0]?.data;
   if(!b||!m){$('info').textContent='ไม่พบใบหน้า';return}
   const deg=180/Math.PI;
+  const prev=raw;
   raw=Object.fromEntries(b.categories.map(c=>[c.categoryName,c.score]));
   raw.yaw=Math.atan2(m[8],m[10])*deg;
   raw.pitch=-Math.asin(Math.max(-1,Math.min(1,-m[9])))*deg;
   raw.roll=Math.atan2(m[1],m[5])*deg;
-  if($('debugBox').style.display==='block')$('info').textContent='พบใบหน้า '+fps.toFixed(0)+' fps\n'+Object.entries(inputs()).map(([k,x])=>k.padEnd(13)+x.toFixed(2)).join('\n');
+  if(prev)for(const k in raw){
+    const angle=k==='yaw'||k==='pitch'||k==='roll', delta=raw[k]-prev[k];
+    raw[k]=prev[k]+delta*Math.min(1,(angle?.3:.5)+Math.abs(delta)*(angle?.1:4));
+  }
+  if($('debugBox').style.display==='block')$('info').textContent='พบใบหน้า\n'+Object.entries(inputs()).map(([k,x])=>k.padEnd(13)+x.toFixed(2)).join('\n');
 }
 $('cal').onclick=()=>{if(!raw)return say('ยังไม่พบใบหน้า');zero={...raw};say('คาลิเบรตแล้ว')};
 function diag(){
@@ -263,7 +332,9 @@ async function shrink(blob){
   return new Promise(ok=>c.toBlob(ok));
 }
 function apply(){
-  if(app){app.renderer.backgroundColor=parseInt(cfg.bg.slice(1),16);app.ticker.maxFPS=+cfg.fps}
+  if(app){app.renderer.backgroundColor=parseInt(cfg.bg.slice(1),16);app.ticker.maxFPS=cfg.fps>=60?0:+cfg.fps;
+    const res=Math.min(devicePixelRatio,cfg.res);
+    if(app.renderer.resolution!==res){app.renderer.resolution=res;app.renderer.resize(innerWidth,innerHeight)}}
   document.body.style.background=cfg.bg;
   model?.scale.set(baseScale*cfg.scale);
   for(const k in defs)$('c_'+k).value=cfg[k];
@@ -272,13 +343,23 @@ function apply(){
 for(const [k,label,type,min,max,step] of [
   ['bg','สีพื้นหลัง','color'],['scale','ขนาดโมเดล','range',.2,4,.05],['head','ความไวหันหน้า','range',.2,2,.1],
   ['mouth','ความไวปาก','range',.5,3,.1],['smooth','ความนุ่มนวล','range',.2,3,.1],['fade','เวลาเปลี่ยนท่า (วินาที)','range',0,2,.1],
-  ['fps','FPS','range',15,60,15],['tex','ความละเอียดภาพ (โหลดโมเดลใหม่)','range',1024,4096,1024]]){
+  ['fps','FPS','range',15,60,15],['res','ความคมชัด (สูง = หนักขึ้น)','range',.75,2,.25],['eye','หลับตา (ต่ำ = หลับง่าย)','range',.25,.7,.05],['rate','ตรวจจับต่อวินาที (สูง = หนักขึ้น)','range',10,30,5],['tex','ความละเอียดภาพ (โหลดโมเดลใหม่)','range',1024,4096,1024]]){
   const row=document.createElement('div'), i=document.createElement('input');
   row.innerHTML='<span>'+label+'</span>';
   Object.assign(i,{id:'c_'+k,type}); if(type==='range')Object.assign(i,{min,max,step});
   i.oninput=()=>{cfg[k]=type==='range'?+i.value:i.value;apply()};
   row.appendChild(i); $('set').appendChild(row);
 }
+const meter=document.createElement('div');
+meter.style.cssText='position:fixed;top:calc(4px + env(safe-area-inset-top));right:6px;color:#fff;background:#000a;font:12px monospace;padding:2px 6px;pointer-events:none';
+document.body.appendChild(meter);
+let frames=0, since=performance.now();
+app?.ticker.add(()=>{
+  frames++;
+  const dt=performance.now()-since; if(dt<500)return;
+  meter.textContent=Math.round(frames*1000/dt)+' FPS'+(land||worker?' | face '+Math.round(detects*1000/dt)+(worker?' W':' M'):'');
+  frames=detects=0; since+=dt;
+});
 const rb=document.createElement('button'); rb.textContent='คืนค่าเริ่มต้น';
 rb.onclick=()=>{cfg={...defs};apply()}; $('set').appendChild(rb);
 apply();
