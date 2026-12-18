@@ -21,7 +21,7 @@ input{display:none}
 <div id="ui"><div id="msg">เลือกไฟล์ zip ของโมเดล</div>
 <label>เปิดโมเดล<input id="file" type="file" accept=".zip"></label>
 <button id="camBtn">เปิดกล้อง</button><button id="cal">คาลิเบรต (มองตรง หน้านิ่ง)</button><button id="dbgBtn">Debug</button><button id="mir">สลับซ้ายขวา</button>
-<button id="setBtn">ตั้งค่า</button><button id="reset">จัดกลางจอ</button><button id="hide">ซ่อนปุ่ม (แตะ 2 ครั้งเพื่อแสดง)</button></div>
+<button id="emoBtn">อารมณ์→โมเดล: เปิด</button><button id="setBtn">ตั้งค่า</button><button id="reset">จัดกลางจอ</button><button id="hide">ซ่อนปุ่ม (แตะ 2 ครั้งเพื่อแสดง)</button></div>
 <div id="set" class="off"></div>
 <script src="https://cubism.live2d.com/sdk-web/cubismcore/live2dcubismcore.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/pixi.js@6.5.10/dist/browser/pixi.min.js"></script>
@@ -153,12 +153,19 @@ $('file').onchange=async e=>{
   }catch(err){say('ผิดพลาด: '+err.message)}
 };
 
+let emoOn=true, ew={droop:0,excite:0}, ph=0;
 let maps=[], land=null, raw=null, zero={}, mirror=false, t=0, last=0, smooth={}, eyeBlink;
 
 // runs before physics, so tracking and breathing drive hair/tail
 function drive(core,dt){
   t+=dt;
-  const breath=.5-.5*Math.cos(t*2*Math.PI/3.5);
+  // emotion -> body language, eased in and out (works on any model; parts a model lacks are simply unaffected)
+  const on=emoOn&&raw, n=emotion.name, sc=emotion.score;
+  const goal={droop:on&&(n==='sad'||n==='angry')?sc:0, excite:on&&(n==='happy'||n==='surprised')?sc:0};
+  for(const k in ew)ew[k]+=(goal[k]-ew[k])*(1-Math.exp(-dt/.35));
+  const rate=1/3.5+(1/1.3-1/3.5)*ease(Math.min(1,ew.excite*1.5));
+  ph+=dt*rate*2*Math.PI;
+  const breath=.5-.5*Math.cos(ph);
   core.setParameterValueById('ParamBreath',breath);
   const im=model.internalModel;
   if(!raw){ if(eyeBlink)im.eyeBlink=eyeBlink; return }
@@ -189,7 +196,7 @@ function inputs(){
   const avg=k=>(d(k+'Left')+d(k+'Right'))/2;
   const o=clamp(Math.max(d('mouthFunnel'),d('mouthPucker')));
   const jaw=clamp((d('jawOpen')-.02)/.6*cfg.mouth);
-  const brow=side=>clamp(.5+cfg.brow*(Math.max(d('browInnerUp'),d('browOuterUp'+side))*.6-d('browDown'+side)*.9));
+  const brow=side=>clamp(.5-.35*ease(Math.min(1,ew.droop*1.5))+cfg.brow*(Math.max(d('browInnerUp'),d('browOuterUp'+side))*.6-d('browDown'+side)*.9));
   return {
     BrowL:brow(mirror?'Left':'Right'), BrowR:brow(mirror?'Right':'Left'),
     FaceAngleX:d('yaw')*s*cfg.head, FaceAngleY:d('pitch')*cfg.head, FaceAngleZ:d('roll')*s*cfg.head,
@@ -311,8 +318,9 @@ function onFace(r){
   raw.yaw=Math.atan2(m[8],m[10])*deg;
   raw.pitch=-Math.asin(Math.max(-1,Math.min(1,-m[9])))*deg;
   raw.roll=Math.atan2(m[1],m[5])*deg;
-  if(raw&&$('debugBox').style.display==='block'){
-    const e=classify(); $('emo').textContent=EMO[e.name]+' '+Math.round(e.score*100)+'%';
+  if(raw&&(emoOn||$('debugBox').style.display==='block')){
+    const e=classify();
+    if($('debugBox').style.display==='block')$('emo').textContent=EMO[e.name]+' '+Math.round(e.score*100)+'%';
   }
   if(prev)for(const k in raw){
     const angle=k==='yaw'||k==='pitch'||k==='roll', delta=raw[k]-prev[k];
@@ -332,6 +340,7 @@ function diag(){
   $('diag').textContent=t.split('\n').slice(0,30).join('\n');
 }
 $('dbgBtn').onclick=()=>{diag();$('debugBox').style.display=$('debugBox').style.display==='block'?'none':'block'};
+$('emoBtn').onclick=()=>{emoOn=!emoOn;$('emoBtn').textContent='อารมณ์→โมเดล: '+(emoOn?'เปิด':'ปิด')};
 $('mir').onclick=()=>{mirror=!mirror};
 
 const pts=new Map();
